@@ -1068,6 +1068,7 @@ catch(n){return{success:!1,error:String(n)}}});
         'let u=(t&&t.baseUrl||"").trim().replace(/\\/+$/,""),k=(t&&t.apiKey||"").trim();'
         'if(!u)return{success:!1,error:"baseUrl 为空"};'
         'let cs=[];'
+        'let ai=u.toLowerCase().indexOf("/anthropic");if(ai>0){let b=u.slice(0,ai);cs.push(b+"/v1/models");cs.push(b+"/models")}'
         'if(u.endsWith("/v1")){cs.push(u+"/models");cs.push(u.replace(/\\/v1$/,"")+"/models")}'
         'else{cs.push(u+"/v1/models");cs.push(u+"/models")}'
         'if(u.endsWith("/api"))cs.unshift(u+"/v1/models");'
@@ -1195,9 +1196,9 @@ let pid2=String(r2.providerId||"");if(!pid2)continue;
 for(let r2 of rules){
 let pid2=String(r2.providerId||"");if(!pid2)continue;
 let c=r2.config||{},acc=c.access||{},api=c.api||{};
-let ids=[].concat(c.personalModelIds||[],pm[pid2]||[]),models={};
+let ids=[].concat(c.personalModelIds||[],pm[pid2]||[],c.modelOrder||[]),models={};
 for(let id of ids){let s2=String(id||"").trim();if(s2&&!models[s2])models[s2]={name:s2}}
-pcCands.push({pid:pid2,p:{name:r2.providerName,kind:zkind(api.type),models:models,
+pcCands.push({pid:pid2,p:{name:r2.providerName,kind:zkind(api.type||api.baseUrl),models:models,
 options:{baseURL:String(api.baseUrl||""),apiKey:String(acc.apiKey||"")}},name:String(r2.providerName||"")})}
 srcTried.push("provider_config.json:"+pcCands.length)}}catch(_){srcTried.push("provider_config.json:err")}
 // ② config.json 的 provider（旧格式）→ 归一化成同一形状；已被 ① 覆盖的 providerId 跳过
@@ -2442,6 +2443,9 @@ def main() -> int:
     ap.add_argument("--force", action="store_true",
                     help="跳过备份指纹校验（备份与当前文件不是同一版本时强制继续，慎用）")
     ap.add_argument("--verbose", action="store_true", help="打印安装探测的每一步结果")
+    ap.add_argument("--allow-running", action="store_true",
+                    help="ZCode 运行中也允许写入（仅 asar 级补丁；写完后重启客户端生效）。"
+                         "默认运行中拒绝写入")
     ap.add_argument("--all", action="store_true",
                     help="对所有功能生效（等价于同时给出全部补丁参数）："
                          "`--all --check` 一条命令体检全部功能，`--all` 全部打上，"
@@ -2509,13 +2513,21 @@ def main() -> int:
         if not ok:
             fails.append(f"{title} @ {target}")
 
-    # ---------- 预检：运行中一律不打补丁（asar 被锁） ----------
+    # ---------- 预检：默认运行中不写；--allow-running 允许只写 app.asar ----------
+    # 四个补丁参数（--usage-chart / --tps-footer / --model-puller / --enhance-prompt）
+    # 全部只改 app.asar，不碰 config.json / provider_config.json，因此运行中写入是安全的：
+    # 当前进程启动时已读过 asar，运行期替换不会影响它；下次启动读到的就是新内容。
+    # 这样即使客户端一直不“完全退出”（托盘常驻/子进程残留），升级后也能自愈。
     if not args.check and not args.dry_run:
         if zcode_running():
-            print("[!] 检测到 ZCode 正在运行 —— 打补丁/还原前请完全退出 ZCode")
-            print("    运行中 app.asar 会被锁定")
-            print("    只查看状态：加 --check；预演改动：加 --dry-run")
-            return 2
+            if not args.allow_running:
+                print("[!] 检测到 ZCode 正在运行 —— 打补丁/还原前请完全退出 ZCode")
+                print("    运行中写 app.asar 不会影响当前会话，但重启后才会生效")
+                print("    确认要现在写入（仅 asar 级补丁）：加 --allow-running")
+                print("    只查看状态：加 --check；预演改动：加 --dry-run")
+                return 2
+            print("[i] ZCode 正在运行：--allow-running 只改写 app.asar；"
+                  "当前会话不生效，重启 ZCode 后生效")
 
     try:
         asars = _resolve_asars(args.target)

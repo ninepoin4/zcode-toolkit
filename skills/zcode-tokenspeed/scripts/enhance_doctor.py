@@ -117,14 +117,14 @@ def build_candidates(root: Path) -> tuple[list[dict], dict, list[str], dict]:
                 acc = c.get("access") or {}
                 api = c.get("api") or {}
                 models = {}
-                for i in list(c.get("personalModelIds") or []) + pm.get(pid, []):
+                for i in list(c.get("personalModelIds") or []) + pm.get(pid, []) + list(c.get("modelOrder") or []):
                     s = str(i or "").strip()
                     if s and s not in models:
                         models[s] = {"name": s}
                 pccands.append({
                     "pid": pid,
                     "name": str(r.get("providerName") or ""),
-                    "kind": zkind(api.get("type")),
+                    "kind": zkind(api.get("type") or api.get("baseUrl")),
                     "baseURL": str(api.get("baseUrl") or ""),
                     "apiKey": str(acc.get("apiKey") or ""),
                     "models": list(models),

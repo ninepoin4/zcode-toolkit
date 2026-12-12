@@ -3,8 +3,8 @@
 """zcode-tokenspeed 插件开关同步（由 SessionStart hook 调用）
 
 把客户端补丁同步到期望状态：
-  字节级补丁（用量图表 / 弹窗加宽 / 档位配置）—— 立即写入，下次启动可见
-  重打包级补丁（状态栏 / 滑条 / 增强 / 拉取）—— 交给退出后看护，ZCode 退出时写入
+  asar 级补丁（图表 / 状态栏 / 增强 / 拉取）—— 优先在运行中直接写入 app.asar，
+  下次启动生效；只有写入被占用或需要还原时，才转交退出后看护。
 
 **零配置自动注入**：ZCode 只在用户点过「保存配置」后才把开关写进 config.json。
 如果没保存过就什么都不做，用户看到的就是「装好了但没生效」。所以这里改为：
@@ -42,6 +42,9 @@ except ImportError:                    # 被别处 import 时脚本目录可能�
 HERE = Path(__file__).resolve().parent
 PATCHER = HERE / "zcode_patcher.py"
 WATCHDOG = HERE / "apply_after_exit.py"
+# 用户点过“稍后”的记录：24 小时内对同一组待办不再重复弹窗（clear/compact 也会触发
+# SessionStart，不记一下就会每次新会话都弹，很烦）。
+PROMPT_SNOOZE = HERE / "_prompt_snooze.json"
 CONFIG = Path.home() / ".zcode" / "cli" / "config.json"
 # 插件 id 会随安装方式变化（本地 dev-default-xxxx、市场安装的 id 等），
 # 因此按前缀匹配而不是写死某个 id —— 换台机器/换安装方式也能正确定位配置。
@@ -334,14 +337,20 @@ def _summary_failures(out: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def run_patcher(args, revert: bool) -> str:
-    """立即执行一次改写。返回 "ok" / "refused" / "fail"。
+def run_patcher(args, revert: bool, allow_running: bool = False) -> str:
+    """立即执行一次改写。返回 "ok" / "refused" / "locked" / "fail"。
 
-    `refused` 是独立的一态，不能和 `fail` 混在一起：zcode_patcher.py 在「ZCode 正在运行」
-    时会明确打印拒绝原因并返回 2 —— 这不是失败，而是「现在不能写，等退出后写」，
-    调用方要据此把这项转交给 apply_after_exit.py（见 PATCHES 上方注释）。
+    `refused` / `locked` 是独立的两态，不能和 `fail` 混在一起：
+      * refused：zcode_patcher.py 在「ZCode 正在运行」时明确拒绝（返回 2）；
+      * locked ：文件被短暂占用（WinError 5/32），退避重试后仍失败；
+    这两类都不是「补丁本身坏了」，调用方应转交 apply_after_exit.py 在退出后重试。
     """
-    cmd = [sys.executable, str(PATCHER), *args] + (["--revert"] if revert else [])
+    cmd = [sys.executable, str(PATCHER), *args]
+    if allow_running:
+        cmd.append("--allow-running")
+    if revert:
+        cmd.append("--revert")
+    flags = (" --allow-running" if allow_running else "") + (" --revert" if revert else "")
     r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace",
                        cwd=str(HERE), timeout=300,
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
@@ -357,8 +366,11 @@ def run_patcher(args, revert: bool) -> str:
     summary_failed = _summary_failures(out)
     ok = (r.returncode == 0 and not rejected
           and not (summary_failed is not None and summary_failed > 0))
-    verdict = "refused" if refused else ("ok" if ok else "fail")
-    log(f"$ zcode_patcher.py {' '.join(args)}{' --revert' if revert else ''} -> "
+    locked = any(mark in out for mark in (
+        "WinError 5", "WinError 32", "拒绝访问", "另一个程序正在使用此文件",
+        "being used by another process"))
+    verdict = "refused" if refused else ("locked" if locked else ("ok" if ok else "fail"))
+    log(f"$ zcode_patcher.py {' '.join(args)}{flags} -> "
         f"{verdict}\n{out}".rstrip())
     return verdict
 
@@ -428,7 +440,69 @@ def resolve_wanted() -> tuple[dict, str]:
     return merged, source
 
 
-def run_sync(echo: bool = False) -> str:
+def prompt_force_restart(wanted: dict) -> bool:
+    """补丁待应用时弹窗询问是否强制重启 ZCode（Windows）。
+
+    为什么需要：重打包级补丁要替换整个 app.asar，而运行中的 ZCode 占用该文件，
+    os.replace 直接 WinError 5；而用户点窗口 × 只是最小化到托盘，子进程残留会让
+    看护永远等不到退出。这里给一个一键入口：确认后 taskkill 全部 ZCode.exe，
+    看护随即写入、并自动把 ZCode 拉起来。
+
+    返回 True 表示已请求强制退出。
+    """
+    if os.name != "nt":
+        log("补丁待应用：请完全退出 ZCode（当前平台没有一键重启弹窗）")
+        return False
+    try:
+        from apply_after_exit import zcode_running
+        if not zcode_running():
+            return False          # 已经退出，看护会自己写
+    except Exception:
+        pass
+    try:
+        import ctypes
+        import hashlib
+        try:
+            key = hashlib.sha1(json.dumps(wanted, sort_keys=True, ensure_ascii=False)
+                               .encode()).hexdigest()
+        except Exception:
+            key = ""
+        if key and PROMPT_SNOOZE.is_file():
+            try:
+                st = json.loads(PROMPT_SNOOZE.read_text(encoding="utf-8"))
+                if st.get("key") == key and time.time() - float(st.get("ts", 0)) < 86400:
+                    log("补丁待应用：24 小时内已选择稍后，跳过弹窗")
+                    return False
+            except Exception:
+                pass
+        MB_YESNO = 0x4
+        MB_ICONQUESTION = 0x20
+        MB_TOPMOST = 0x40000
+        MB_SETFOREGROUND = 0x10000
+        msg = ("ZCode 增强补丁待应用（客户端更新后需要重启一次才能写入 app.asar）。\n\n"
+               "是否立即重启并应用？\n"
+               "当前会话会中断；补丁写入后 ZCode 会自动重新启动。")
+        r = ctypes.windll.user32.MessageBoxW(
+            0, msg, "ZCode 增强补丁",
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND)
+        if r == 6:                # IDYES
+            log("用户确认：强制重启 ZCode 以应用补丁")
+            subprocess.run(["taskkill", "/IM", "ZCode.exe", "/F"],
+                           capture_output=True, timeout=30, **no_window_kwargs())
+            return True
+        try:
+            PROMPT_SNOOZE.write_text(
+                json.dumps({"key": key, "ts": time.time()}, ensure_ascii=False),
+                encoding="utf-8")
+        except Exception:
+            pass
+        log("用户选择稍后：看护继续等待 ZCode 退出（24 小时内不再弹窗）")
+    except Exception as exc:
+        log(f"重启提示失败: {exc!r}")
+    return False
+
+
+def run_sync(echo: bool = False, prompt_restart: bool = False) -> str:
     """真正干活的同步逻辑。返回一句话结论（同时写进日志与心跳）。
 
     echo=False 时**不往 stdout 写任何东西**：钩子的 stdout 会被按 JSON schema 严格校验，
@@ -467,10 +541,10 @@ def run_sync(echo: bool = False) -> str:
                 deferred[key] = want
                 refreshed.append(key)
                 continue
-            verdict = run_patcher(args, revert=False)
+            verdict = run_patcher(args, revert=False, allow_running=True)
             if verdict == "ok":
                 changed.append(f"{key}→开（更新为当前版本）")
-            elif verdict == "refused":
+            elif verdict in ("refused", "locked"):
                 deferred[key] = want
                 refreshed.append(key)
             else:
@@ -483,12 +557,14 @@ def run_sync(echo: bool = False) -> str:
         else:
             continue  # 已一致
         if repack:
+            # 重打包级补丁必须替换整个 app.asar，而运行中的 ZCode 会占用该文件
+            # （os.replace → WinError 5），因此不能在运行中硬写；交给看护。
             deferred[key] = want
             continue
-        verdict = run_patcher(args, revert=need_revert)
+        verdict = run_patcher(args, revert=need_revert, allow_running=not need_revert)
         if verdict == "ok":
             changed.append(f"{key}→{'开' if want else '关'}")
-        elif verdict == "refused":
+        elif verdict in ("refused", "locked"):
             # 客户端在运行 → 现在写不了，转交退出后看护（这不是失败）
             deferred[key] = want
         else:
@@ -496,10 +572,12 @@ def run_sync(echo: bool = False) -> str:
 
     if deferred:
         start_watchdog(deferred)
+        if prompt_restart:
+            prompt_force_restart(deferred)
 
     parts = []
     if changed:
-        parts.append("已写入: " + "、".join(changed))
+        parts.append("已写入 app.asar（重启 ZCode 后生效）: " + "、".join(changed))
     if refreshed:
         parts.append("插件已更新，客户端退出时重注入为新版（下次启动可见）: "
                      + "、".join(refreshed))
@@ -605,18 +683,17 @@ def build_notice(is_upgrade: bool = False, version: str = "") -> str:
     ver_tag = f"至 v{version} " if version else ""
     if is_upgrade:
         return (
-            f"检测到 ZCode 客户端已升级{ver_tag}！官方升级会覆盖客户端文件，增强补丁已在后台自动重新排期：\n"
-            "· 全部补丁项将在你**完全退出 ZCode**（托盘图标右键 → 退出，关窗口不算）时由后台看护自动写入；\n"
-            "  写入完成后看护会自动重启 ZCode，下次启动即可重新恢复全部增强功能！\n"
+            f"检测到 ZCode 客户端已升级{ver_tag}！官方升级会覆盖客户端文件，"
+            "增强补丁正在**直接写入 app.asar**（无需等待完全退出）：\n"
+            "· 写入成功后，**重启 ZCode**（托盘图标右键 → 退出，再打开）即可恢复全部增强功能；\n"
+            "· 若个别文件被占用，退出后由后台看护自动补写并重启。\n"
             "· 随时可运行自检核对当前各补丁状态（只读）：\n"
             f'    python "{doctor}"'
         )
     return (
         f"{NOTICE_HEAD}。本次会话启动时已在后台开始同步：\n"
-        "· 八项补丁（思考档位配置、用量页去截断、模型弹窗加宽、TPS 状态栏、思考强度滑条、"
-        "增强提示词、模型拉取按钮）都要等你**完全退出 ZCode**（托盘图标右键 → 退出）时才会写入 ——\n"
-        "  客户端运行期间会拒绝改写 app.asar 与 provider_config.json；退出后由看护写入，"
-        "并自动把 ZCode 重新拉起来，再启动即可见。\n"
+        "· 补丁会直接写入 app.asar，**重启 ZCode 后生效**；\n"
+        "  若个别文件被占用，退出后由看护补写并自动重启，不需要反复退出。\n"
         "这一条只在首次自动注入时出现。想核对结果可以运行（只读，可选）：\n"
         f'    python "{doctor}"'
     )
@@ -636,7 +713,7 @@ def main() -> None:
 
     if "--worker" in argv:
         beat("后台同步已启动")
-        beat(run_sync(echo=False))
+        beat(run_sync(echo=False, prompt_restart=("--prompt-restart" in argv)))
         return
 
     if "--detach" in argv:
@@ -645,7 +722,7 @@ def main() -> None:
         notify, is_up, ver = detect_upgrade_or_first_run()
         if notify:
             emit_notice(is_upgrade=is_up, version=ver)
-        if not spawn_detached(["--worker", "--from-hook"]):
+        if not spawn_detached(["--worker", "--from-hook", "--prompt-restart"]):
             beat(run_sync(echo=False))  # 兜底：后台起不来就前台做完
         return
 

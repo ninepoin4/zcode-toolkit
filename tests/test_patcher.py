@@ -97,15 +97,15 @@ def patcher_stubbed(sync, states=None, verdicts=None):
       check_state   → 查表返回（默认全 "on"，即「客户端已一致」，最安全的基线）
       run_patcher   → 只记录，不执行（默认返回 "ok"；verdicts 可让某组参数返回 "refused"/"fail"）
       start_watchdog→ 只记录，不起进程
-    调用记录形如 ("run", ("--usage-chart",), False) / ("watchdog", {"tps_footer": True})。
+    调用记录形如 ("run", ("--usage-chart",), False, True) / ("watchdog", {"tps_footer": True})。
     """
     table = states or {}
     vtable = verdicts or {}
     calls = []
     orig = (sync.check_state, sync.run_patcher, sync.start_watchdog)
     sync.check_state = lambda args: table.get(tuple(args), "on")
-    sync.run_patcher = lambda args, revert: (
-        calls.append(("run", tuple(args), revert)),
+    sync.run_patcher = lambda args, revert, allow_running=False: (
+        calls.append(("run", tuple(args), revert, allow_running)),
         vtable.get(tuple(args), "ok"))[1]
     sync.start_watchdog = lambda wanted: calls.append(("watchdog", dict(wanted)))
     try:
@@ -1620,7 +1620,7 @@ class TestSyncModes(unittest.TestCase):
                 self._run("--detach")
         finally:
             self.sync.spawn_detached = orig
-        self.assertEqual(spawned, [["--worker", "--from-hook"]])
+        self.assertEqual(spawned, [["--worker", "--from-hook", "--prompt-restart"]])
         self.assertIn("[钩子]", self.sync.STAMP.read_text(encoding="utf-8"))
 
     def test_detach_falls_back_to_foreground_when_spawn_fails(self):
@@ -2188,7 +2188,7 @@ class TestAutoInject(unittest.TestCase):
                 summary = self.sync.run_sync(echo=False)
         finally:
             self.sync.read_options, self.sync.declared_defaults = orig
-        self.assertEqual(calls, [("run", ("--usage-chart",), False),
+        self.assertEqual(calls, [("run", ("--usage-chart",), False, True),
                                  ("watchdog", {"usage_chart": True})])
         self.assertNotIn("未处理", summary)
         self.assertIn("ZCode 退出时写入", summary)
